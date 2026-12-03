@@ -16,7 +16,7 @@ data class MusicSource(
     val id: String,
     val kind: MusicSourceKind,
     val label: String,
-    /** Persistable tree URI for SAF roots; null for MediaStore phone library. */
+    /** Persistable tree URI for SAF roots; null for the Android media index. */
     val treeUri: String? = null,
     val enabled: Boolean = true,
     val preferred: Boolean = false,
@@ -28,9 +28,9 @@ data class MusicSource(
 ) {
     val kindLabel: String
         get() = when (kind) {
-            MusicSourceKind.PHONE_MEDIASTORE -> "PHONE STORAGE"
-            MusicSourceKind.PHONE_FOLDER -> "PHONE FOLDER"
-            MusicSourceKind.USB_SSD -> "USB SSD"
+            MusicSourceKind.PHONE_MEDIASTORE -> "ANDROID MEDIA INDEX"
+            MusicSourceKind.PHONE_FOLDER -> "DEVICE FOLDER"
+            MusicSourceKind.USB_SSD -> "USB FOLDER"
             MusicSourceKind.SD_CARD -> "SD CARD"
             MusicSourceKind.OTHER -> "LIBRARY ROOT"
         }

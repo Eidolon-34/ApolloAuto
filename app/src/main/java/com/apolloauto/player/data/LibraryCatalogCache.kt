@@ -2,7 +2,9 @@ package com.apolloauto.player.data
 
 import android.content.Context
 import android.net.Uri
-import org.json.JSONArray
+import android.util.AtomicFile
+import android.util.JsonReader
+import android.util.JsonToken
 import org.json.JSONObject
 import java.io.File
 
@@ -22,44 +24,78 @@ class LibraryCatalogCache(context: Context) {
         return out
     }
 
-    fun load(sourceId: String): List<Track> {
-        val file = fileFor(sourceId)
-        if (!file.isFile) return emptyList()
+    fun load(sourceId: String): List<Track> = read(fileFor(sourceId))
+
+    fun loadCheckpoint(sourceId: String): List<Track> = read(checkpointFor(sourceId))
+
+    private fun read(file: File): List<Track> {
         return runCatching {
-            val arr = JSONArray(file.readText())
-            buildList(arr.length()) {
-                for (i in 0 until arr.length()) {
-                    parseTrack(arr.getJSONObject(i))?.let(::add)
+            JsonReader(AtomicFile(file).openRead().bufferedReader(Charsets.UTF_8)).use { reader ->
+                reader.beginArray()
+                buildList {
+                    while (reader.hasNext()) {
+                        if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+                            reader.skipValue()
+                            continue
+                        }
+                        val row = JSONObject()
+                        reader.beginObject()
+                        while (reader.hasNext()) {
+                            val name = reader.nextName()
+                            when (reader.peek()) {
+                                JsonToken.STRING -> row.put(name, reader.nextString())
+                                JsonToken.NUMBER -> {
+                                    val number = reader.nextString()
+                                    row.put(name, number.toLongOrNull() ?: number)
+                                }
+                                JsonToken.BOOLEAN -> row.put(name, reader.nextBoolean())
+                                else -> reader.skipValue()
+                            }
+                        }
+                        reader.endObject()
+                        parseTrack(row)?.let(::add)
+                    }
+                    reader.endArray()
                 }
             }
         }.getOrDefault(emptyList())
     }
 
-    fun save(sourceId: String, tracks: List<Track>) {
-        val file = fileFor(sourceId)
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        runCatching {
-            // Stream each track rather than retaining another full JSON object graph/string.
-            tmp.bufferedWriter().use { writer ->
-                writer.write("[")
-                tracks.forEachIndexed { index, track ->
-                    if (index != 0) writer.write(",")
-                    writer.write(toJson(track).toString())
-                }
-                writer.write("]")
+    fun save(sourceId: String, tracks: List<Track>): Boolean = write(fileFor(sourceId), tracks)
+
+    fun saveCheckpoint(sourceId: String, tracks: List<Track>): Boolean = write(checkpointFor(sourceId), tracks)
+
+    private fun write(file: File, tracks: List<Track>): Boolean {
+        val atomic = AtomicFile(file)
+        val stream = try { atomic.startWrite() } catch (_: Exception) { return false }
+        return try {
+            val writer = stream.bufferedWriter()
+            writer.write("[")
+            tracks.forEachIndexed { index, track ->
+                if (index != 0) writer.write(",")
+                writer.write(toJson(track).toString())
             }
-            if (!tmp.renameTo(file)) {
-                tmp.copyTo(file, overwrite = true)
-                tmp.delete()
-            }
-        }.onFailure {
-            tmp.delete()
+            writer.write("]")
+            writer.flush()
+            atomic.finishWrite(stream)
+            true
+        } catch (_: Exception) {
+            atomic.failWrite(stream)
+            false
         }
     }
 
-    fun remove(sourceId: String) {
-        fileFor(sourceId).delete()
+    fun clearCheckpoint(sourceId: String) {
+        AtomicFile(checkpointFor(sourceId)).delete()
     }
+
+    fun remove(sourceId: String) {
+        AtomicFile(fileFor(sourceId)).delete()
+        clearCheckpoint(sourceId)
+    }
+
+    private fun checkpointFor(sourceId: String): File =
+        File(dir, fileFor(sourceId).name + ".partial")
 
     private fun fileFor(sourceId: String): File {
         val safe = sourceId.replace(Regex("[^A-Za-z0-9._-]"), "_")
@@ -82,6 +118,8 @@ class LibraryCatalogCache(context: Context) {
         .put("relativePath", t.relativePath)
         .put("available", t.available)
         .put("dateAddedMs", t.dateAddedMs)
+        .put("indexedVolume", t.indexedVolume)
+        .put("indexedRemovable", t.indexedRemovable)
 
     private fun parseTrack(o: JSONObject): Track? = runCatching {
         val uriStr = o.getString("uri")
@@ -102,7 +140,9 @@ class LibraryCatalogCache(context: Context) {
             }.getOrDefault(MusicSourceKind.PHONE_MEDIASTORE),
             relativePath = o.optString("relativePath", ""),
             available = o.optBoolean("available", true),
-            dateAddedMs = o.optLong("dateAddedMs", 0L)
+            dateAddedMs = o.optLong("dateAddedMs", 0L),
+            indexedVolume = o.optString("indexedVolume").takeIf { it.isNotBlank() && it != "null" },
+            indexedRemovable = o.optBoolean("indexedRemovable")
         )
     }.getOrNull()
 }

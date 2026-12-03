@@ -36,7 +36,9 @@ class AlbumArtEnricher(
     private suspend fun enrichLocked(maxTracks: Int): Int {
         val missing = libraryStore.tracks.value
             .asSequence()
-            .filter { it.artworkUri == null && it.available }
+            // Background cover probes must not open a removable file while playing elsewhere.
+            .filter { it.artworkUri == null && it.available && !it.indexedRemovable &&
+                it.sourceKind != MusicSourceKind.USB_SSD && it.sourceKind != MusicSourceKind.SD_CARD }
             .take(maxTracks)
             .toList()
         if (missing.isEmpty()) {

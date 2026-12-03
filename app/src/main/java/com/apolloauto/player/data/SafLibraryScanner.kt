@@ -36,7 +36,7 @@ class SafLibraryScanner(
             if (root == null || !root.exists() || !root.canRead()) {
                 val msg = "Cannot open folder — re-select it in Settings → Library"
                 Log.e(TAG, "open failed source=${source.id} uri=$uriStr exists=${root?.exists()} canRead=${root?.canRead()}")
-                sourceStore.recordScanFailure(source.id, msg, connected = false)
+                sourceStore.recordScanFailure(source.id, msg, markTracksOffline = true)
                 libraryStore.setStatus(msg)
                 return@withContext ScanOutcome(emptyList(), emptyList(), msg, connected = false)
             }
@@ -44,12 +44,12 @@ class SafLibraryScanner(
             libraryStore.setStatus("Scanning ${source.label}… (folder open)")
             val tracks = ArrayList<Track>(512)
             val playlists = ArrayList<DiscoveredPlaylistFile>(32)
-            var lastProgressMs = 0L
+            val preview = sourceStore.needsScanPreview(source.id)
+            val publish = ScanProgressPolicy()
             walk(root.name ?: source.label, root, "", source, tracks, playlists, ScanTraversalBudget(), 0) {
                 val now = android.os.SystemClock.elapsedRealtime()
-                if (now - lastProgressMs >= 1_000L) {
-                    lastProgressMs = now
-                    sourceStore.previewScan(source.id, tracks.toList())
+                if (publish.shouldPublish(tracks.size, now)) {
+                    if (preview) sourceStore.previewScan(source.id, tracks)
                     libraryStore.setStatus("Scanning ${source.label}… ${tracks.size} tracks so far")
                 }
             }

@@ -7,7 +7,6 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.ComponentActivity
@@ -40,9 +39,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlaylistAdd
-import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -68,7 +65,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.apolloauto.player.ApolloApp
-import com.apolloauto.player.data.LibrarySource
+import com.apolloauto.player.data.LibraryFilter
+import com.apolloauto.player.data.LibraryFilterState
 import com.apolloauto.player.data.M3uImportPreview
 import com.apolloauto.player.data.Playlist
 import com.apolloauto.player.data.PlaylistStore
@@ -92,10 +90,12 @@ import com.apolloauto.player.ui.home.CompactApolloHeader
 import com.apolloauto.player.ui.home.HomeDestination
 import com.apolloauto.player.ui.home.LibraryCategory
 import com.apolloauto.player.ui.home.LibraryFilterChips
-import com.apolloauto.player.ui.home.NowPlayingCard
+import com.apolloauto.player.ui.home.RadioHome
 import com.apolloauto.player.ui.hud.ApolloHudButton
 import com.apolloauto.player.ui.hud.useKenneyChrome
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -142,12 +142,34 @@ private fun ApolloHomeScreen() {
     var addTrackId by remember { mutableStateOf<String?>(null) }
     var addTrackTitle by remember { mutableStateOf("") }
     var m3uPreview by remember { mutableStateOf<M3uImportPreview?>(null) }
+    var importBusy by remember { mutableStateOf(false) }
+    fun previewPlaylist(uri: Uri) {
+        if (importBusy) return
+        importBusy = true
+        scope.launch {
+            try {
+                runLibraryAction(
+                    action = {
+                        val catalog = app.libraryStore.tracks.value
+                        m3uPreview = withContext(Dispatchers.IO) {
+                            app.m3uPlaylistService.preview(uri, catalog)
+                        }
+                    },
+                    onFailure = {
+                        Toast.makeText(context, "Could not open this M3U playlist.", Toast.LENGTH_LONG).show()
+                    },
+                    onCancelled = {}
+                )
+            } finally { importBusy = false }
+        }
+    }
     val playStats by app.playHistoryStore.stats.collectAsState()
     val firstSeen by app.trackFirstSeenStore.map.collectAsState()
     val kenney = useKenneyChrome(interfaceStyle)
 
     val libFilter by app.musicSourceStore.filter.collectAsState()
-    val filtered = remember(tracks, query, libFilter) {
+    val filtered = remember(tracks, query, libFilter, destination) {
+        if (destination != HomeDestination.LIBRARY) return@remember emptyList()
         val base = app.musicSourceStore.filteredTracks()
         val q = query.trim()
         if (q.isEmpty()) base
@@ -162,17 +184,22 @@ private fun ApolloHomeScreen() {
             }
         }
     }
-    val carTracks = remember(tracks, playlists, query) {
+    val carTracks = remember(tracks, playlists, query, destination, libraryCategory) {
+        val showsCarFavorites = destination == HomeDestination.CAR ||
+            (destination == HomeDestination.LIBRARY && libraryCategory == LibraryCategory.CAR)
+        if (!showsCarFavorites) return@remember emptyList()
         filterList(app.playlistStore.resolveById(PlaylistStore.CAR_FAVORITES_ID, tracks), query)
     }
     val selectedPlaylistTracks = remember(tracks, playlists, selectedPlaylistId, query) {
         val id = selectedPlaylistId ?: return@remember emptyList()
         filterList(app.playlistStore.resolveById(id, tracks), query)
     }
-    val newTracks = remember(tracks, firstSeen, query) {
+    val newTracks = remember(tracks, firstSeen, query, destination, libraryCategory) {
+        if (destination != HomeDestination.LIBRARY || libraryCategory != LibraryCategory.NEW) return@remember emptyList()
         filterList(SmartPlaylistQueries.recentlyAdded(tracks, firstSeen), query)
     }
-    val unplayedTracks = remember(tracks, playStats, query) {
+    val unplayedTracks = remember(tracks, playStats, query, destination, libraryCategory) {
+        if (destination != HomeDestination.LIBRARY || libraryCategory != LibraryCategory.UNPLAYED) return@remember emptyList()
         filterList(SmartPlaylistQueries.unplayed(tracks, playStats), query)
     }
 
@@ -233,34 +260,6 @@ private fun ApolloHomeScreen() {
         requestLibraryScan(force = false)
     }
 
-    val openPhoneFolder = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(uri, flags)
-            }
-            scope.launch {
-                app.libraryScanCoordinator.addPhoneFolder(uri, uri.lastPathSegment)
-            }
-        }
-    }
-
-    val openTree = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(uri, flags)
-            }
-            scope.launch {
-                app.libraryScanCoordinator.addUsbOrExternal(uri, uri.lastPathSegment)
-            }
-        }
-    }
-
     fun openSettings() {
         context.startActivity(Intent(context, SettingsActivity::class.java))
     }
@@ -286,7 +285,7 @@ private fun ApolloHomeScreen() {
                     val companionLine by app.themeStore.companionLine.collectAsState()
                     CompactApolloHeader(
                         themeLabel = themeId.label.take(14),
-                        sourceLabel = source.name,
+                        sourceLabel = if (source == com.apolloauto.player.data.LibrarySource.USB) "USB" else "DEVICE",
                         playing = playback.playing,
                         sleepLabel = if (sleep.running) "SLEEP ${sleep.remainingMs / 60000}m" else null,
                         companionLine = companionLine,
@@ -295,132 +294,41 @@ private fun ApolloHomeScreen() {
 
                     when (destination) {
                         HomeDestination.HOME -> {
-                            Text(status, color = p.dim, fontFamily = body, fontSize = ApolloTypeScale.metaSp.sp, maxLines = 1)
-                            Spacer(Modifier.height(ApolloSpace.space8))
-                            SourceScanRow(
-                                filter = libFilter,
-                                scanning = scanning,
-                                onFilterAll = {
-                                    app.musicSourceStore.setFilter(
-                                        com.apolloauto.player.data.LibraryFilterState(
-                                            com.apolloauto.player.data.LibraryFilter.ALL
-                                        )
-                                    )
-                                },
-                                onFilterPhone = {
-                                    app.musicSourceStore.setFilter(
-                                        com.apolloauto.player.data.LibraryFilterState(
-                                            com.apolloauto.player.data.LibraryFilter.PHONE
-                                        )
-                                    )
-                                },
-                                onFilterUsb = {
-                                    app.musicSourceStore.setFilter(
-                                        com.apolloauto.player.data.LibraryFilterState(
-                                            com.apolloauto.player.data.LibraryFilter.USB
-                                        )
-                                    )
-                                },
-                                onScan = { requestLibraryScan() },
-                                onChangePhoneFolder = {
-                                    launchLibraryFolderPicker({ openPhoneFolder.launch(null) }) { error ->
-                                        app.libraryStore.setStatus("Android folder picker unavailable (${error.javaClass.simpleName}). No scan started.")
-                                    }
-                                },
-                                onLinkUsb = {
-                                    launchLibraryFolderPicker({ openTree.launch(null) }) { error ->
-                                        app.libraryStore.setStatus("Android folder picker unavailable (${error.javaClass.simpleName}). No scan started.")
-                                    }
-                                }
-                            )
-                            Spacer(Modifier.height(ApolloSpace.panelGap))
-                            NowPlayingCard(
+                            RadioHome(
                                 title = playback.title,
                                 artist = playback.artist,
-                                album = playback.album,
-                                artworkUri = playback.artworkUri,
+                                artwork = playback.artworkUri,
+                                status = if (scanning) "Indexing music · " + status else status,
                                 playing = playback.playing,
-                                shuffle = playback.shuffle,
-                                repeatMode = playback.repeatMode,
-                                inCarFavorites = playback.mediaId.isNotBlank() &&
-                                    app.playlistStore.isInCarFavorites(playback.mediaId),
                                 progress = progressOf(playback.positionMs, playback.durationMs),
-                                positionLabel = fmtMs(playback.positionMs),
-                                durationLabel = fmtMs(playback.durationMs),
-                                interfaceStyle = interfaceStyle,
-                                onOpenPlayer = {
-                                    context.startActivity(Intent(context, NowPlayingActivity::class.java))
-                                },
-                                onPrev = controller::skipPrevious,
-                                onToggle = controller::togglePlayPause,
+                                onPrevious = controller::skipPrevious,
+                                onPlayPause = controller::togglePlayPause,
                                 onNext = controller::skipNext,
-                                onShuffle = controller::toggleShuffle,
-                                onRemix = controller::remixShuffle,
-                                onRepeat = controller::cycleRepeat,
-                                onToggleCarFavorite = {
-                                    if (playback.mediaId.isNotBlank()) {
-                                        app.playlistStore.toggleCarFavorite(playback.mediaId)
-                                    }
+                                onLibrary = {
+                                    libraryCategory = LibraryCategory.FOLDERS
+                                    selectedFolder = null
+                                    destination = HomeDestination.LIBRARY
                                 },
-                                onAddToPlaylist = {
-                                    if (playback.mediaId.isNotBlank()) {
-                                        addTrackId = playback.mediaId
-                                        addTrackTitle = playback.title
-                                    }
-                                }
-                            )
-                            Spacer(Modifier.height(ApolloSpace.panelGap))
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    "LIBRARY // ${filtered.size}",
-                                    color = p.primary,
-                                    fontFamily = body,
-                                    fontSize = ApolloTypeScale.sectionSp.sp,
-                                    letterSpacing = 1.sp
-                                )
-                                Text(
-                                    "SEE ALL",
-                                    color = p.accent,
-                                    fontFamily = body,
-                                    fontSize = ApolloTypeScale.metaSp.sp,
-                                    modifier = Modifier
-                                        .clickable {
-                                            destination = HomeDestination.LIBRARY
-                                            libraryCategory = LibraryCategory.TRACKS
-                                        }
-                                        .padding(ApolloSpace.space4)
-                                )
-                            }
-                            Spacer(Modifier.height(ApolloSpace.space8))
-                            TrackList(
-                                tracks = filtered.take(40),
-                                playingId = playback.mediaId,
-                                playlistStore = app.playlistStore,
-                                modifier = Modifier.weight(1f),
-                                onPlay = { list, index ->
-                                    // Preview list is capped for UI; always queue the full filtered library.
-                                    val id = list.getOrNull(index)?.id
-                                    val fullIndex = if (id != null) {
-                                        filtered.indexOfFirst { it.id == id }.coerceAtLeast(0)
-                                    } else {
-                                        index.coerceIn(0, (filtered.size - 1).coerceAtLeast(0))
-                                    }
-                                    controller.playTracks(filtered, fullIndex)
+                                onPlaylists = {
+                                    selectedPlaylistId = null
+                                    destination = HomeDestination.PLAYLISTS
                                 },
-                                onAdd = { track ->
-                                    addTrackId = track.id
-                                    addTrackTitle = track.title
-                                },
-                                onToggleCar = { app.playlistStore.toggleCarFavorite(it.id) }
+                                onCarMode = ::openCarMode
                             )
                         }
 
                         HomeDestination.LIBRARY -> {
                             SearchField(query) { app.libraryStore.setQuery(it) }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf("All" to LibraryFilter.ALL, "Device" to LibraryFilter.PHONE, "Removable" to LibraryFilter.USB)
+                                    .forEach { (label, filter) ->
+                                        ApolloHudButton(
+                                            if (libFilter.mode == filter) "$label ✓" else label,
+                                            { app.musicSourceStore.setFilter(LibraryFilterState(filter)) },
+                                            Modifier.weight(1f), height = 48.dp
+                                        )
+                                    }
+                            }
                             Spacer(Modifier.height(ApolloSpace.space8))
                             LibraryFilterChips(
                                 selected = libraryCategory,
@@ -432,11 +340,13 @@ private fun ApolloHomeScreen() {
                                 }
                             )
                             Spacer(Modifier.height(ApolloSpace.space8))
-                            val recentTracks = remember(tracks) {
-                                app.playHistoryStore.recentlyPlayed(tracks)
+                            val recentTracks = remember(tracks, playStats, libraryCategory) {
+                                if (libraryCategory == LibraryCategory.RECENT) app.playHistoryStore.recentlyPlayed(tracks)
+                                else emptyList()
                             }
-                            val topTracks = remember(tracks) {
-                                app.playHistoryStore.mostPlayed(tracks)
+                            val topTracks = remember(tracks, playStats, libraryCategory) {
+                                if (libraryCategory == LibraryCategory.TOP) app.playHistoryStore.mostPlayed(tracks)
+                                else emptyList()
                             }
                             Text(
                                 when (libraryCategory) {
@@ -459,16 +369,19 @@ private fun ApolloHomeScreen() {
                             Spacer(Modifier.height(ApolloSpace.space8))
                             when (libraryCategory) {
                                 LibraryCategory.FOLDERS -> {
+                                    val indexedLabels by app.deviceScanner.volumes.collectAsState()
                                     val grouped = remember(filtered) { filtered.groupBy { it.folderIdentity() } }
                                     val folderKeys = remember(grouped) {
                                         grouped.keys.flatMap { it.ancestors() }.distinct()
-                                            .sortedWith(compareBy({ it.sourceId }, { it.path }))
+                                            .sortedWith(compareBy({ it.sourceId }, { it.indexedVolume }, { it.path }))
                                     }
                                     val folder = selectedFolder
                                     if (folder == null) {
                                         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                             items(folderKeys) { key ->
-                                                val label = librarySources.find { it.id == key.sourceId }?.label ?: "Music source"
+                                                val label = key.indexedVolume?.let { volume ->
+                                                    indexedLabels[volume] ?: "Indexed storage"
+                                                } ?: librarySources.find { it.id == key.sourceId }?.label ?: "Music source"
                                                 Text(
                                                     "$label / ${key.path.ifEmpty { "Root files" }} · ${grouped[key]?.size ?: 0}",
                                                     color = p.soft, fontFamily = body,
@@ -478,7 +391,7 @@ private fun ApolloHomeScreen() {
                                                     }.padding(vertical = 16.dp, horizontal = 12.dp)
                                                 )
                                             }
-                                            if (grouped.isEmpty()) item { Text("No folders yet. Link USB and scan in Home.", color = p.dim) }
+                                            if (grouped.isEmpty()) item { Text("No folders yet. Check Settings → Library.", color = p.dim) }
                                         }
                                     } else {
                                         val folderTracks = remember(filtered, folder, includeSubfolders) {
@@ -506,7 +419,7 @@ private fun ApolloHomeScreen() {
                                     tracks = filtered,
                                     playingId = playback.mediaId,
                                     playlistStore = app.playlistStore,
-                                    emptyText = "No tracks yet. Scan phone or link USB.",
+                                    emptyText = "No tracks yet. Check Settings → Library.",
                                     modifier = Modifier.weight(1f),
                                     onPlay = { list, index -> controller.playTracks(list, index) },
                                     onAdd = { track ->
@@ -652,20 +565,8 @@ private fun ApolloHomeScreen() {
                                                 val created = app.playlistStore.create("Deck ${playlists.size}")
                                                 selectedPlaylistId = created.id
                                             },
-                                            onImportM3u = { uri ->
-                                                scope.launch {
-                                                    runCatching {
-                                                        m3uPreview = app.m3uPlaylistService.preview(
-                                                            uri,
-                                                            app.libraryStore.tracks.value
-                                                        )
-                                                    }.onFailure {
-                                                        app.libraryStore.setStatus(
-                                                            "M3U import failed: ${it.message ?: "error"}"
-                                                        )
-                                                    }
-                                                }
-                                            },
+                                            onImportM3u = ::previewPlaylist,
+                                    importBusy = importBusy,
                                             onDelete = { id -> app.playlistStore.delete(id) },
                                             kenney = kenney
                                         )
@@ -716,20 +617,8 @@ private fun ApolloHomeScreen() {
                                         val created = app.playlistStore.create("Deck ${playlists.size}")
                                         selectedPlaylistId = created.id
                                     },
-                                    onImportM3u = { uri ->
-                                        scope.launch {
-                                            runCatching {
-                                                m3uPreview = app.m3uPlaylistService.preview(
-                                                    uri,
-                                                    app.libraryStore.tracks.value
-                                                )
-                                            }.onFailure {
-                                                app.libraryStore.setStatus(
-                                                    "M3U import failed: ${it.message ?: "error"}"
-                                                )
-                                            }
-                                        }
-                                    },
+                                    onImportM3u = ::previewPlaylist,
+                                    importBusy = importBusy,
                                     onDelete = { id -> app.playlistStore.delete(id) },
                                     kenney = kenney
                                 )
@@ -829,7 +718,7 @@ private fun ApolloHomeScreen() {
                     }
                 }
 
-                ApolloBottomNav(
+                if (destination != HomeDestination.HOME) ApolloBottomNav(
                     current = when (destination) {
                         HomeDestination.SETTINGS -> HomeDestination.HOME
                         else -> destination
@@ -963,74 +852,6 @@ private fun PlaylistDetailHeader(
 }
 
 @Composable
-private fun SourceScanRow(
-    filter: com.apolloauto.player.data.LibraryFilterState,
-    scanning: Boolean,
-    onFilterAll: () -> Unit,
-    onFilterPhone: () -> Unit,
-    onFilterUsb: () -> Unit,
-    onScan: () -> Unit,
-    onChangePhoneFolder: () -> Unit,
-    onLinkUsb: () -> Unit
-) {
-    val p = LocalHudPalette.current
-    val body = LocalBodyFont.current
-    Column {
-        Row(horizontalArrangement = Arrangement.spacedBy(ApolloSpace.space8)) {
-            CompactChip(
-                "ALL",
-                filter.mode == com.apolloauto.player.data.LibraryFilter.ALL,
-                Modifier.weight(1f),
-                onFilterAll
-            )
-            CompactChip(
-                "PHONE",
-                filter.mode == com.apolloauto.player.data.LibraryFilter.PHONE,
-                Modifier.weight(1f),
-                onFilterPhone
-            )
-            CompactChip(
-                "USB",
-                filter.mode == com.apolloauto.player.data.LibraryFilter.USB,
-                Modifier.weight(1f),
-                onFilterUsb
-            )
-            CompactChip("SCAN", false, Modifier.weight(0.9f), onScan)
-        }
-        Spacer(Modifier.height(ApolloSpace.space8))
-        Row(horizontalArrangement = Arrangement.spacedBy(ApolloSpace.space8)) {
-            CompactChip("PHONE FOLDER", false, Modifier.weight(1f), onChangePhoneFolder)
-            CompactChip("LINK USB", false, Modifier.weight(1f), onLinkUsb)
-        }
-        if (scanning) {
-            Spacer(Modifier.height(ApolloSpace.space8))
-            LinearProgressIndicator(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(3.dp),
-                color = p.accent,
-                trackColor = p.panel
-            )
-        }
-        Row(modifier = Modifier.padding(top = 2.dp)) {
-            Icon(
-                Icons.Default.PhoneAndroid,
-                contentDescription = null,
-                tint = p.dim,
-                modifier = Modifier.size(14.dp)
-            )
-            Spacer(Modifier.width(4.dp))
-            Text(
-                "PHONE FOLDER = only that folder (no ringtones) · Settings → Library",
-                color = p.dim,
-                fontFamily = body,
-                fontSize = 11.sp
-            )
-        }
-    }
-}
-
-@Composable
 private fun CompactChip(
     label: String,
     selected: Boolean,
@@ -1132,7 +953,7 @@ private fun TrackRow(
                 if (playing) p.accent.copy(alpha = if (kenney) 0.12f else 0.08f)
                 else p.panel.copy(alpha = if (kenney) 0.82f else 0.65f)
             )
-            .clickable(onClick = onPlay)
+            .clickable(enabled = track.available, onClick = onPlay)
             .padding(horizontal = ApolloSpace.space8),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1148,7 +969,7 @@ private fun TrackRow(
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                track.displayArtist(),
+                if (track.available) track.displayArtist() else "Storage offline",
                 color = p.dim,
                 fontFamily = body,
                 fontSize = ApolloTypeScale.metaSp.sp,
@@ -1201,6 +1022,7 @@ private fun PlaylistBrowser(
     onOpen: (String) -> Unit,
     onCreate: () -> Unit,
     onImportM3u: (Uri) -> Unit,
+    importBusy: Boolean,
     onDelete: (String) -> Unit,
     kenney: Boolean = false,
     modifier: Modifier = Modifier
@@ -1213,22 +1035,17 @@ private fun PlaylistBrowser(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        if (!isM3uUri(context, uri)) {
-            Toast.makeText(context, "Please select an .m3u or .m3u8 file", Toast.LENGTH_SHORT).show()
-            return@rememberLauncherForActivityResult
-        }
         onImportM3u(uri)
     }
     fun launchImport() {
-        importM3u.launch(
-            arrayOf(
-                "audio/x-mpegurl",
-                "audio/mpegurl",
-                "application/vnd.apple.mpegurl",
-                "application/x-mpegurl",
-                "text/plain"
-            )
-        )
+        if (importBusy) return
+        launchLibraryFolderPicker({ importM3u.launch(arrayOf("*/*")) }) {
+            Toast.makeText(
+                context,
+                "This radio could not open Android’s file picker. Playback and your library are unchanged.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
     Column(modifier.fillMaxSize()) {
         Row(
@@ -1362,20 +1179,6 @@ private fun filterList(list: List<Track>, query: String): List<Track> {
             it.album.lowercase().contains(q) ||
             it.folder.lowercase().contains(q)
     }
-}
-
-private fun isM3uUri(context: Context, uri: Uri): Boolean {
-    val name = runCatching {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor ->
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
-            }
-    }.getOrNull()
-        ?: uri.lastPathSegment
-        ?: return false
-    val lower = name.lowercase()
-    return lower.endsWith(".m3u") || lower.endsWith(".m3u8")
 }
 
 private fun progressOf(position: Long, duration: Long): Float {

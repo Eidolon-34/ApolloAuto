@@ -150,6 +150,7 @@ enum class VisualizerMode {
 class AudioVisualizerController {
     private var visualizer: Visualizer? = null
     private var lastSession = 0
+    private val captureSurfaces = mutableSetOf<Any>()
     val sceneRuntime = VisualizerSceneRuntime()
 
     private val bands = 48
@@ -230,8 +231,21 @@ class AudioVisualizerController {
     fun isFrameStale(thresholdMs: Long = 750L): Boolean =
         _active.value && frameAgeMs() > thresholdMs
 
+    /** Capture is only needed while a visualizer surface is in the foreground. */
+    fun setCaptureSurfaceVisible(owner: Any, visible: Boolean) {
+        if (visible) {
+            if (captureSurfaces.add(owner) && captureSurfaces.size == 1) attach(lastSession)
+        } else if (captureSurfaces.remove(owner) && captureSurfaces.isEmpty()) {
+            releaseCaptureOnly()
+        }
+    }
+
     fun attach(audioSessionId: Int) {
-        if (audioSessionId == 0) return
+        if (audioSessionId <= 0) return
+        if (captureSurfaces.isEmpty()) {
+            lastSession = audioSessionId
+            return
+        }
         if (audioSessionId == lastSession && visualizer != null) {
             runCatching { visualizer?.enabled = true }
             _active.value = visualizer != null
@@ -245,6 +259,7 @@ class AudioVisualizerController {
         attachCount++
         runCatching {
             val viz = Visualizer(audioSessionId)
+            visualizer = viz
             val range = Visualizer.getCaptureSizeRange()
             viz.captureSize = range[1].coerceAtMost(512)
             viz.scalingMode = Visualizer.SCALING_MODE_NORMALIZED
@@ -255,13 +270,15 @@ class AudioVisualizerController {
                         waveform: ByteArray?,
                         samplingRate: Int
                     ) {
-                        if (waveform == null || waveform.isEmpty()) return
+                        if (visualizer !== this@AudioVisualizerController.visualizer ||
+                            waveform == null || waveform.isEmpty()
+                        ) return
                         val out = FloatArray(wavePoints)
-                        val step = (waveform.size / out.size).coerceAtLeast(1)
                         var peak = 0f
                         var energy = 0f
                         for (i in out.indices) {
-                            val v = ((waveform[i * step].toInt() and 0xFF) - 128) / 128f
+                            val sample = i * waveform.size / out.size
+                            val v = ((waveform[sample].toInt() and 0xFF) - 128) / 128f
                             out[i] = v
                             val abs = kotlin.math.abs(v)
                             peak = max(peak, abs)
@@ -290,7 +307,7 @@ class AudioVisualizerController {
                         fft: ByteArray?,
                         samplingRate: Int
                     ) {
-                        if (fft == null || fft.size < 4) return
+                        if (visualizer !== this@AudioVisualizerController.visualizer || fft == null || fft.size < 4) return
                         val n = fft.size
                         val magnitudes = FloatArray(n / 2)
                         // DC
@@ -352,17 +369,14 @@ class AudioVisualizerController {
                 true
             )
             viz.enabled = true
-            visualizer = viz
             _active.value = true
             _captureSource.value = CaptureSource.PLAYBACK_SESSION
             if (debugLogging) Log.d(TAG, "capture attached session=$audioSessionId attachCount=$attachCount")
             publishCaptureDiag()
         }.onFailure {
             captureInterruptCount++
-            _active.value = false
-            _captureSource.value = CaptureSource.DECORATIVE
+            releaseCaptureOnly()
             if (debugLogging) Log.w(TAG, "capture attach failed session=$audioSessionId", it)
-            publishCaptureDiag()
         }
     }
 
@@ -372,6 +386,7 @@ class AudioVisualizerController {
      */
     fun setEnabled(enabled: Boolean) {
         playbackPaused = !enabled
+        if (captureSurfaces.isEmpty()) return
         if (enabled) {
             runCatching { visualizer?.enabled = true }
             if (visualizer != null) {
@@ -412,11 +427,12 @@ class AudioVisualizerController {
     }
 
     private fun releaseCaptureOnly() {
-        runCatching {
-            visualizer?.enabled = false
-            visualizer?.release()
-        }
+        val previous = visualizer
         visualizer = null
+        if (previous != null) {
+            runCatching { previous.enabled = false }
+            runCatching { previous.release() }
+        }
         _active.value = false
         _captureSource.value = CaptureSource.DECORATIVE
         publishCaptureDiag()

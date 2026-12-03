@@ -78,6 +78,8 @@ import com.apolloauto.player.ui.hud.ApolloHudTab
 import com.apolloauto.player.ui.hud.ApolloSciFiPanel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 class NowPlayingActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -94,6 +96,10 @@ class NowPlayingActivity : ComponentActivity() {
 private fun NowPlayingScreen(onClose: () -> Unit) {
     val context = LocalContext.current
     val app = ApolloApp.instance
+    ObserveVisualizerSurface(app.visualizerController)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val lifecycleState by lifecycle.currentStateFlow.collectAsState()
+    val surfaceResumed = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
     val p = LocalHudPalette.current
     val layout by app.themeStore.playerLayout.collectAsState()
     val controller = remember { PlayerController(context.applicationContext) }
@@ -109,7 +115,6 @@ private fun NowPlayingScreen(onClose: () -> Unit) {
     DisposableEffect(Unit) {
         controller.connect()
         onDispose {
-            app.visualizerController.setEnabled(false)
             controller.release()
         }
     }
@@ -124,14 +129,15 @@ private fun NowPlayingScreen(onClose: () -> Unit) {
     val micPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
+        if (granted && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             val session = app.playbackBridge?.audioSessionId() ?: 0
             if (session != 0) app.visualizerController.attach(session)
             app.visualizerController.setEnabled(true)
         }
     }
 
-    LaunchedEffect(playback.playing) {
+    LaunchedEffect(playback.playing, surfaceResumed) {
+        if (!surfaceResumed) return@LaunchedEffect
         if (playback.playing) {
             val granted = ContextCompat.checkSelfPermission(
                 context,

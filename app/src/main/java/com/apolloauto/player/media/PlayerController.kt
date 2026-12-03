@@ -85,8 +85,17 @@ class PlayerController(private val context: Context) {
     fun playTracks(tracks: List<Track>, startIndex: Int = 0) {
         val ctrl = controller ?: return
         if (tracks.isEmpty()) return
-        val items = tracks.map { it.toMediaItem() }
-        val apply = stableQueue.replaceQueue(items, startIndex.coerceIn(0, items.lastIndex))
+        val first = startIndex.coerceIn(tracks.indices)
+        val items = ArrayList<MediaItem>(tracks.size)
+        var availableStart = 0
+        tracks.forEachIndexed { index, track ->
+            if (track.available) {
+                if (index < first) availableStart++
+                items.add(track.toMediaItem())
+            }
+        }
+        if (items.isEmpty()) return
+        val apply = stableQueue.replaceQueue(items, availableStart.coerceAtMost(items.lastIndex))
         applyingQueue = true
         try {
             ctrl.shuffleModeEnabled = false

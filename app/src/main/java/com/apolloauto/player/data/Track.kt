@@ -20,5 +20,7 @@ data class Track(
     val relativePath: String = "",
     val available: Boolean = true,
     /** Epoch ms when the file was added (MediaStore DATE_ADDED or DocumentFile lastModified). */
-    val dateAddedMs: Long = 0L
+    val dateAddedMs: Long = 0L,
+    val indexedVolume: String? = null,
+    val indexedRemovable: Boolean = false
 )

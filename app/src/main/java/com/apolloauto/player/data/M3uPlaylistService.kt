@@ -22,11 +22,16 @@ class M3uPlaylistService(
     private val playlistStore: PlaylistStore
 ) {
     fun preview(uri: Uri, catalog: List<Track>, playlistDir: String = ""): M3uImportPreview {
+        val fileName = displayName(uri)
+        require(fileName?.endsWith(".m3u", ignoreCase = true) == true ||
+            fileName?.endsWith(".m3u8", ignoreCase = true) == true) {
+            "Please select an .m3u or .m3u8 file"
+        }
         val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBoundedBytes(2 * 1024 * 1024) }
             ?: error("Cannot read playlist")
         val parsed = M3uParser.parse(bytes, preferUtf8 = true)
         val resolved = M3uPathResolver.resolve(parsed, catalog, playlistDir)
-        val title = displayName(uri)?.substringBeforeLast('.')?.ifBlank { null }
+        val title = fileName?.substringBeforeLast('.')?.ifBlank { null }
             ?: "Imported playlist"
         return M3uImportPreview(
             title = title,

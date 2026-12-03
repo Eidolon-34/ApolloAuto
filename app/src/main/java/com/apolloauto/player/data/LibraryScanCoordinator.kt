@@ -13,7 +13,7 @@ import kotlinx.coroutines.withContext
 
 /**
  * Scans all enabled music sources without blocking playback.
- * MediaStore phone library + SAF roots (phone folders / USB / SD).
+ * Android indexed audio and user-granted storage folders.
  */
 class LibraryScanCoordinator(
     private val context: Context,
@@ -31,12 +31,21 @@ class LibraryScanCoordinator(
         scanAllLocked(autoImportDiscoveredM3u)
     }
 
-    /** Coalesce automatic requests; manual refresh remains available. */
-    suspend fun scanDue() {
-        if (scanMutex.isLocked || sourceStore.sources.value.none {
-            it.enabled && AutoScanPolicy.isDue(it.lastScanMs, System.currentTimeMillis())
-        }) return
-        runScan { scanAllLocked(autoImportDiscoveredM3u = true, onlyDue = true) }
+    /** Coalesce automatic requests; unchanged indexed volumes do not need a row scan. */
+    suspend fun scanDue() = withContext(Dispatchers.IO) {
+        if (scanMutex.isLocked) return@withContext
+        val due = sourceStore.sources.value.filter { source ->
+            source.enabled && (AutoScanPolicy.isDue(source.lastScanMs, System.currentTimeMillis()) ||
+                (source.kind == MusicSourceKind.PHONE_MEDIASTORE && deviceScanner.refreshNeeded()))
+        }
+        if (due.isNotEmpty()) runScan { scanAllLocked(true, due, forceIndex = false) }
+    }
+
+    suspend fun scanStorageChanged() = runScan {
+        val sources = sourceStore.sources.value.filter { it.enabled &&
+            (it.kind == MusicSourceKind.PHONE_MEDIASTORE || it.kind == MusicSourceKind.USB_SSD ||
+                it.kind == MusicSourceKind.SD_CARD) }
+        if (sources.isNotEmpty()) scanAllLocked(true, sources, forceIndex = false)
     }
 
     /**
@@ -65,11 +74,11 @@ class LibraryScanCoordinator(
         }
     }
 
-    private suspend fun scanAllLocked(autoImportDiscoveredM3u: Boolean, onlyDue: Boolean = false) {
-        val sources = sourceStore.sources.value.filter { it.enabled && (!onlyDue || AutoScanPolicy.isDue(it.lastScanMs, System.currentTimeMillis())) }
-            // MediaStore first so tracks appear quickly while SAF trees walk.
-            .sortedBy { if (it.kind == MusicSourceKind.PHONE_MEDIASTORE) 0 else 1 }
-        if (onlyDue && sources.isEmpty()) return
+    private suspend fun scanAllLocked(
+        autoImportDiscoveredM3u: Boolean,
+        sources: List<MusicSource> = sourceStore.sources.value.filter { it.enabled },
+        forceIndex: Boolean = true
+    ) {
         if (sources.isEmpty()) {
             libraryStore.setScanning(false)
             libraryStore.setStatus("No music sources enabled — open Settings → Library")
@@ -80,9 +89,10 @@ class LibraryScanCoordinator(
         libraryStore.setStatus("Scanning ${sources.size} source(s)…")
         Log.i(TAG, "scanAllEnabled: ${sources.joinToString { "${it.kind}/${it.label}" }}")
         try {
-            for (source in sources) {
+            // Indexed audio usually returns before document trees finish walking.
+            for (source in sources.sortedBy { it.kind != MusicSourceKind.PHONE_MEDIASTORE }) {
                 try {
-                    scanOneLocked(source, autoImportDiscoveredM3u)
+                    scanOneLocked(source, autoImportDiscoveredM3u, forceIndex)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -94,8 +104,7 @@ class LibraryScanCoordinator(
             val total = libraryStore.tracks.value.size
             if (total == 0) {
                 libraryStore.setStatus(
-                    "Scan finished — 0 tracks. Re-select your music folder in Settings → Library " +
-                        "(SAF permission is required after reinstall)."
+                    "Scan finished with 0 tracks. Check indexed audio or add a folder in Settings → Library."
                 )
             }
         } finally {
@@ -114,31 +123,42 @@ class LibraryScanCoordinator(
         finally { sourceStore.clearScanPreview(source.id) }
     }
 
-    private suspend fun scanOneLocked(source: MusicSource, autoImportDiscoveredM3u: Boolean = true) {
+    private suspend fun scanOneLocked(
+        source: MusicSource,
+        autoImportDiscoveredM3u: Boolean = true,
+        forceIndex: Boolean = true
+    ) {
         coroutineContext.ensureActive()
         when (source.kind) {
             MusicSourceKind.PHONE_MEDIASTORE -> {
-                val tracks = try {
-                    deviceScanner.scanPhoneLibrary(publishDirectly = false) { batch ->
-                        sourceStore.previewScan(source.id, batch)
-                    }
+                val previous = sourceStore.tracksForSource(source.id)
+                val preview = sourceStore.needsScanPreview(source.id)
+                val result = try {
+                    libraryStore.setStatus("Checking Android indexed audio…")
+                    deviceScanner.scan(previous, forceIndex || preview, if (preview) {
+                        { batch -> sourceStore.previewScan(source.id, batch) }
+                    } else null)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
                     sourceStore.recordScanFailure(
-                        source.id, error.message ?: "Phone provider unavailable", connected = false
+                        source.id, error.message ?: "Android media index unavailable", connected = false
                     )
                     throw error
                 }
-                if (tracks.isEmpty() && sourceStore.tracksForSource(source.id).isNotEmpty()) {
-                    // Permission blip / MediaStore hiccup — keep last good phone catalog.
+                if (result.labels.isEmpty() && result.tracks.isEmpty() && previous.isNotEmpty()) {
                     sourceStore.recordScanFailure(
-                        source.id,
-                        "Phone scan returned empty — keeping previous library",
-                        connected = true
+                        source.id, "Android's index returned no audio. Previous library kept.", connected = false
                     )
+                    deviceScanner.recordObservation(result, keepRevisions = false)
                 } else {
-                    sourceStore.recordScanResult(source.id, tracks, emptyList())
+                    val saved = if (!preview && previous == result.tracks) {
+                        sourceStore.recordUnchangedScan(source.id)
+                        true
+                    } else {
+                        sourceStore.recordScanResult(source.id, result.tracks)
+                    }
+                    deviceScanner.recordObservation(result, keepRevisions = saved)
                 }
             }
             MusicSourceKind.PHONE_FOLDER,
@@ -154,9 +174,7 @@ class LibraryScanCoordinator(
     }
 
     /**
-     * User-selected phone music folder becomes the phone library.
-     * Disables MediaStore (ringtones/notifications/etc.) and other phone folders
-     * so the catalog only shows files under this tree.
+     * Prefer the selected device folder while preserving indexed audio as a fallback.
      */
     suspend fun addPhoneFolder(treeUri: Uri, displayName: String?): MusicSource? = runScan {
         val kind = MusicSourceStore.inferKindFromDisplayName(displayName)
@@ -176,7 +194,7 @@ class LibraryScanCoordinator(
         scanOneLocked(source)
         enrichBounded()
         if (sourceStore.scanErrors.value[source.id] == null) {
-            libraryStore.setStatus("Phone folder active — ${source.label}.")
+            libraryStore.setStatus("Device folder active — ${source.label}.")
         }
         source
     }
@@ -198,18 +216,32 @@ class LibraryScanCoordinator(
     }
 
     private suspend fun importDiscovered(files: List<DiscoveredPlaylistFile>) = withContext(Dispatchers.IO) {
-        val catalog = libraryStore.tracks.value
+        var previousSourceId: String? = null
+        var tracks = emptyList<Track>()
         for (file in files) {
             coroutineContext.ensureActive()
             try {
                 val dir = file.relativePath.substringBeforeLast('/', missingDelimiterValue = "")
-                val preview = m3uService.preview(file.uri, catalog.filter { it.sourceId == file.sourceId }, dir)
+                if (previousSourceId != file.sourceId) {
+                    tracks = sourceStore.tracksForSource(file.sourceId)
+                    previousSourceId = file.sourceId
+                }
+                val preview = m3uService.preview(file.uri, tracks, dir)
                 m3uService.importConfirmed(preview)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 Log.w(TAG, "Skipping unreadable playlist: ${file.name}", error)
             }
+        }
+    }
+
+    suspend fun enrichCachedArtwork() = withContext(Dispatchers.IO) {
+        if (!scanMutex.tryLock()) return@withContext
+        try {
+            enrichBounded()
+        } finally {
+            scanMutex.unlock()
         }
     }
 

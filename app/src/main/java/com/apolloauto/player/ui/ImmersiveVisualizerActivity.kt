@@ -106,6 +106,7 @@ private fun ImmersiveVisualizerScreen(onExit: () -> Unit) {
     val sizePreset = vizSizePresets[mode] ?: com.apolloauto.player.media.VizSizePreset.M
     val libraryTracks by app.libraryStore.tracks.collectAsState()
     val view = LocalView.current
+    ObserveVisualizerSurface(app.visualizerController)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val lifecycleState by lifecycle.currentStateFlow.collectAsState()
     val surfaceVisible = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)

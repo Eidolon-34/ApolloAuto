@@ -1,6 +1,11 @@
 package com.apolloauto.player
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import com.apolloauto.player.data.AlbumArtEnricher
 import com.apolloauto.player.data.AlbumArtResolver
 import com.apolloauto.player.data.DeviceMusicScanner
@@ -28,11 +33,17 @@ import com.apolloauto.player.usb.UsbMusicScanner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class ApolloApp : Application() {
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val storageChanges = Channel<Unit>(Channel.CONFLATED)
+
+    fun onStorageChanged() {
+        storageChanges.trySend(Unit)
+    }
 
     lateinit var libraryStore: LibraryStore
         private set
@@ -85,7 +96,7 @@ class ApolloApp : Application() {
         libraryStore = LibraryStore(this)
         playlistStore = PlaylistStore(this)
         trackFirstSeenStore = TrackFirstSeenStore(this)
-        deviceScanner = DeviceMusicScanner(this, libraryStore)
+        deviceScanner = DeviceMusicScanner(this)
         musicSourceStore = MusicSourceStore(this, libraryStore, trackFirstSeenStore)
         m3uPlaylistService = M3uPlaylistService(this, playlistStore)
         safLibraryScanner = SafLibraryScanner(this, musicSourceStore, libraryStore)
@@ -137,7 +148,27 @@ class ApolloApp : Application() {
             // Existing libraries were scanned without embedded art — fill covers in background.
             appScope.launch(Dispatchers.IO) {
                 delay(1_500)
-                runCatching { artEnricher.enrichMissing(maxTracks = 24) }
+                runCatching { libraryScanCoordinator.enrichCachedArtwork() }
+            }
+        }
+        // Media broadcasts are delivered after Android changes the mounted-volume list.
+        // Conflate bursts without cancelling a scan already in progress.
+        ContextCompat.registerReceiver(this, object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) = onStorageChanged()
+        }, IntentFilter().apply {
+            addAction(Intent.ACTION_MEDIA_MOUNTED)
+            addAction(Intent.ACTION_MEDIA_UNMOUNTED)
+            addAction(Intent.ACTION_MEDIA_REMOVED)
+            addAction(Intent.ACTION_MEDIA_BAD_REMOVAL)
+            addDataScheme("file")
+        }, ContextCompat.RECEIVER_EXPORTED)
+        appScope.launch {
+            for (change in storageChanges) {
+                delay(750)
+                libraryScanCoordinator.scanStorageChanged()
+                // A mounted drive can still be entering the media index.
+                delay(7_000)
+                libraryScanCoordinator.scanDue()
             }
         }
         // Process-scoped checks continue during playback, not a boot service or wake lock.

@@ -20,6 +20,8 @@ class MusicSourceStore(
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val catalogCache = LibraryCatalogCache(context)
     private val previewBySource = linkedMapOf<String, List<Track>>()
+    private val checkpointSizes = mutableMapOf<String, Int>()
+    private val lastCheckpointMs = mutableMapOf<String, Long>()
     private val tracksBySource = linkedMapOf<String, List<Track>>()
     private val playlistFilesBySource = linkedMapOf<String, List<DiscoveredPlaylistFile>>()
 
@@ -38,6 +40,13 @@ class MusicSourceStore(
         // Restore last known catalogs immediately so the library is not empty until rescan.
         catalogCache.loadAll(_sources.value.map { it.id }).forEach { (id, tracks) ->
             tracksBySource[id] = sanitizeSourceTracks(id, tracks)
+        }
+        for (source in _sources.value.filter { it.enabled && it.id !in tracksBySource }) {
+            val checkpoint = sanitizeSourceTracks(source.id, catalogCache.loadCheckpoint(source.id))
+            if (checkpoint.isNotEmpty()) {
+                tracksBySource[source.id] = checkpoint
+                checkpointSizes[source.id] = checkpoint.size
+            }
         }
         // If a SAF phone folder is already enabled, keep MediaStore off (no ringtones mix-in).
         if (_sources.value.any { it.enabled && it.kind == MusicSourceKind.PHONE_FOLDER }) {
@@ -98,13 +107,12 @@ class MusicSourceStore(
             ?: MusicSource(
                 id = PHONE_MEDIASTORE_ID,
                 kind = MusicSourceKind.PHONE_MEDIASTORE,
-                label = "Phone library",
+                label = defaultLabel(MusicSourceKind.PHONE_MEDIASTORE),
                 preferred = true
             )
 
     fun setFilter(state: LibraryFilterState) {
         _filter.value = state
-        publishMerged()
     }
 
     fun rename(id: String, label: String) {
@@ -141,6 +149,8 @@ class MusicSourceStore(
             return
         }
         tracksBySource.remove(id)
+        checkpointSizes.remove(id)
+        lastCheckpointMs.remove(id)
         playlistFilesBySource.remove(id)
         catalogCache.remove(id)
         persist(_sources.value.filterNot { it.id == id })
@@ -193,13 +203,31 @@ class MusicSourceStore(
         return created
     }
 
-    /** Memory-only preview: additive, never removes the last complete catalog. */
+    fun needsScanPreview(sourceId: String): Boolean =
+        tracksForSource(sourceId).isEmpty() || sourceId in checkpointSizes
+
+    /** Publish discoveries while building the first catalog; completed catalogs stay stable. */
     fun previewScan(sourceId: String, discovered: List<Track>) {
-        val existing = tracksBySource[sourceId].orEmpty().associateBy { it.id }
-        previewBySource[sourceId] = mergeScanPreview(existing.values.toList(), sanitizeSourceTracks(sourceId, discovered)
-            .map { track -> existing[track.id]?.let { old ->
-                if (track.artworkUri == null) track.copy(artworkUri = old.artworkUri) else track
-            } ?: track }) { it.id }
+        val previous = tracksForSource(sourceId)
+        previewBySource[sourceId] = if (previous.isEmpty()) {
+            // A scanner may keep appending to its input after this call.
+            discovered.toList()
+        } else {
+            mergeScanPreview(previous, discovered) { it.id }
+        }
+        // First scans persist a bounded checkpoint off Main. Never overwrite a completed catalog.
+        val source = _sources.value.find { it.id == sourceId }
+        val now = android.os.SystemClock.elapsedRealtime()
+        val preview = previewBySource[sourceId].orEmpty()
+        if (source?.enabled == true && (source.trackCount == 0 || sourceId in checkpointSizes) &&
+            checkpointDue(preview.size, checkpointSizes[sourceId] ?: 0, lastCheckpointMs[sourceId], now)
+        ) {
+            lastCheckpointMs[sourceId] = now
+            if (catalogCache.saveCheckpoint(sourceId, preview)) {
+                checkpointSizes[sourceId] = preview.size
+                tracksBySource[sourceId] = preview
+            }
+        }
         publishMerged(noteFirstSeen = false)
     }
 
@@ -213,16 +241,15 @@ class MusicSourceStore(
         playlistFiles: List<DiscoveredPlaylistFile> = emptyList(),
         error: String? = null,
         connected: Boolean = true
-    ) {
-        val cleaned = sanitizeSourceTracks(sourceId, tracks)
+    ): Boolean {
         // Keep previously enriched covers when a fast rescan omits embedded art.
-        val previousArt = tracksBySource[sourceId].orEmpty()
+        val previousArt = tracksBySource[sourceId].orEmpty().asSequence()
             .mapNotNull { t -> t.artworkUri?.let { uri -> t.id to uri } }
             .toMap()
         val merged = if (previousArt.isEmpty()) {
-            cleaned
+            tracks
         } else {
-            cleaned.map { t ->
+            tracks.map { t ->
                 if (t.artworkUri != null) t
                 else previousArt[t.id]?.let { t.copy(artworkUri = it) } ?: t
             }
@@ -230,7 +257,12 @@ class MusicSourceStore(
         previewBySource.remove(sourceId)
         tracksBySource[sourceId] = merged
         playlistFilesBySource[sourceId] = playlistFiles
-        catalogCache.save(sourceId, merged)
+        val saved = catalogCache.save(sourceId, merged)
+        if (saved) {
+            catalogCache.clearCheckpoint(sourceId)
+            checkpointSizes.remove(sourceId)
+            lastCheckpointMs.remove(sourceId)
+        }
         firstSeenStore.noteSeen(merged.map { it.id })
         val errMap = _scanErrors.value.toMutableMap()
         if (error.isNullOrBlank()) errMap.remove(sourceId) else errMap[sourceId] = error
@@ -244,16 +276,33 @@ class MusicSourceStore(
                 connected = connected
             )
         }
-        publishMerged()
+        publishMerged(noteFirstSeen = false)
+        return saved
+    }
+
+    fun recordUnchangedScan(sourceId: String) {
+        _scanErrors.value -= sourceId
+        update(sourceId) {
+            it.copy(lastScanMs = System.currentTimeMillis(), lastError = null, connected = true)
+        }
+        libraryStore.setStatus("${libraryStore.tracks.value.count { it.available }} tracks available")
     }
 
     /**
      * Marks a source scan failed without wiping the last good catalog.
      * Failed SAF/permission rescans used to replace tracks with [] and empty the library.
      */
-    fun recordScanFailure(sourceId: String, error: String, connected: Boolean = false) {
-        val kept = tracksBySource[sourceId]
-            ?: catalogCache.load(sourceId).also { if (it.isNotEmpty()) tracksBySource[sourceId] = it }
+    fun recordScanFailure(
+        sourceId: String,
+        error: String,
+        connected: Boolean = false,
+        markTracksOffline: Boolean = false
+    ) {
+        val cached = tracksBySource[sourceId] ?: catalogCache.load(sourceId)
+        val kept = if (markTracksOffline) {
+            cached.map { if (it.available) it.copy(available = false) else it }
+        } else cached
+        if (kept.isNotEmpty()) tracksBySource[sourceId] = kept
         val errMap = _scanErrors.value.toMutableMap()
         errMap[sourceId] = error
         _scanErrors.value = errMap
@@ -282,6 +331,7 @@ class MusicSourceStore(
         if (artworkByTrackId.isEmpty()) return
         var changed = false
         for ((sourceId, tracks) in tracksBySource.toMap()) {
+            if (sourceId in checkpointSizes) continue
             var sourceChanged = false
             val next = tracks.map { t ->
                 val art = artworkByTrackId[t.id] ?: return@map t
@@ -337,22 +387,25 @@ class MusicSourceStore(
         return when (f.mode) {
             LibraryFilter.ALL -> all
             LibraryFilter.PHONE -> all.filter {
-                it.sourceKind == MusicSourceKind.PHONE_MEDIASTORE ||
-                    it.sourceKind == MusicSourceKind.PHONE_FOLDER
+                !it.indexedRemovable && (it.sourceKind == MusicSourceKind.PHONE_MEDIASTORE ||
+                    it.sourceKind == MusicSourceKind.PHONE_FOLDER)
             }
-            LibraryFilter.USB -> all.filter { it.sourceKind == MusicSourceKind.USB_SSD }
+            LibraryFilter.USB -> all.filter {
+                it.indexedRemovable || it.sourceKind == MusicSourceKind.USB_SSD || it.sourceKind == MusicSourceKind.SD_CARD
+            }
             LibraryFilter.SD -> all.filter { it.sourceKind == MusicSourceKind.SD_CARD }
             LibraryFilter.SOURCE -> all.filter { it.sourceId == f.sourceId }
         }
     }
 
     private fun publishMerged(noteFirstSeen: Boolean = true) {
-        val enabledIds = _sources.value.filter { it.enabled }.map { it.id }.toSet()
-        val merged = (tracksBySource + previewBySource)
-            .filterKeys { it in enabledIds }
-            .values
-            .flatten()
-            .distinctBy { it.id }
+        val catalogs = _sources.value.asSequence()
+            .filter { it.enabled }
+            .mapNotNull { previewBySource[it.id] ?: tracksBySource[it.id] }
+            .filter { it.isNotEmpty() }
+            .toList()
+        // IDs include their source namespace; a single source needs no merge or copy.
+        val merged = catalogs.singleOrNull() ?: catalogs.flatten()
         if (noteFirstSeen) firstSeenStore.noteSeen(merged.map { it.id })
         libraryStore.setTracks(merged)
         val preferred = _sources.value.find { it.preferred && it.enabled }
@@ -364,9 +417,10 @@ class MusicSourceStore(
             }
             else -> libraryStore.setSource(LibrarySource.PHONE)
         }
-        val total = merged.size
-        val online = _sources.value.count { it.enabled && it.connected }
-        libraryStore.setStatus("$total tracks · $online source(s) online")
+        val available = merged.count { it.available }
+        val offline = merged.size - available
+        libraryStore.setStatus(if (offline == 0) "$available tracks available"
+            else "$available tracks available · $offline offline")
     }
 
     private fun update(id: String, transform: (MusicSource) -> MusicSource) {
@@ -386,7 +440,7 @@ class MusicSourceStore(
                 MusicSource(
                     id = PHONE_MEDIASTORE_ID,
                     kind = MusicSourceKind.PHONE_MEDIASTORE,
-                    label = "Phone library",
+                    label = defaultLabel(MusicSourceKind.PHONE_MEDIASTORE),
                     preferred = list.none { it.preferred },
                     enabled = true
                 )
@@ -410,7 +464,7 @@ class MusicSourceStore(
         val phone = MusicSource(
             id = PHONE_MEDIASTORE_ID,
             kind = MusicSourceKind.PHONE_MEDIASTORE,
-            label = "Phone library",
+            label = defaultLabel(MusicSourceKind.PHONE_MEDIASTORE),
             preferred = legacySource != LibrarySource.USB || legacyTree == null,
             enabled = true
         )
@@ -418,7 +472,7 @@ class MusicSourceStore(
             MusicSource(
                 id = "src_legacy_usb",
                 kind = MusicSourceKind.USB_SSD,
-                label = "USB SSD",
+                label = "USB folder",
                 treeUri = legacyTree,
                 preferred = legacySource == LibrarySource.USB,
                 enabled = true,
@@ -462,7 +516,11 @@ class MusicSourceStore(
                         id = o.getString("id"),
                         kind = runCatching { MusicSourceKind.valueOf(o.getString("kind")) }
                             .getOrDefault(MusicSourceKind.OTHER),
-                        label = o.optString("label", "Library"),
+                        label = o.optString("label", "Library").let { label ->
+                            if (o.getString("id") == PHONE_MEDIASTORE_ID &&
+                                label in setOf("All device media (MediaStore)", "Phone library")
+                            ) defaultLabel(MusicSourceKind.PHONE_MEDIASTORE) else label
+                        },
                         treeUri = o.optString("treeUri").takeIf { it.isNotBlank() && it != "null" },
                         enabled = o.optBoolean("enabled", true),
                         preferred = o.optBoolean("preferred", false),
@@ -506,9 +564,9 @@ class MusicSourceStore(
         private const val KEY_SOURCES = "sources_json"
 
         fun defaultLabel(kind: MusicSourceKind): String = when (kind) {
-            MusicSourceKind.PHONE_MEDIASTORE -> "All device media (MediaStore)"
-            MusicSourceKind.PHONE_FOLDER -> "Phone folder"
-            MusicSourceKind.USB_SSD -> "USB SSD"
+            MusicSourceKind.PHONE_MEDIASTORE -> "Indexed audio"
+            MusicSourceKind.PHONE_FOLDER -> "Device folder"
+            MusicSourceKind.USB_SSD -> "USB folder"
             MusicSourceKind.SD_CARD -> "SD Card"
             MusicSourceKind.OTHER -> "Music folder"
         }

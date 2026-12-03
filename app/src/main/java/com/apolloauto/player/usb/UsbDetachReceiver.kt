@@ -14,6 +14,7 @@ class UsbDetachReceiver : BroadcastReceiver() {
             val line = CompanionVoice.usbOutLine()
             ApolloApp.instance.themeStore.speak(line)
             ApolloApp.instance.libraryStore.setStatus(line)
+            ApolloApp.instance.onStorageChanged()
         }
     }
 }

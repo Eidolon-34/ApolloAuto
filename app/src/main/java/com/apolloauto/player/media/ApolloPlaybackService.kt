@@ -342,7 +342,7 @@ class ApolloPlaybackService : MediaLibraryService() {
                 val track = catalog.find { it.id == item.mediaId }
                 track?.toPlayable() ?: item
             }
-            if (resolved.size == 1) {
+            if (resolved.size == 1 && controller.packageName != packageName) {
                 val expanded = expandForPlayback(resolved[0], catalog)
                 if (expanded.items.size > 1) {
                     Log.i(
@@ -377,8 +377,9 @@ class ApolloPlaybackService : MediaLibraryService() {
                 )
             }
 
-            // Single-track taps from AA browse must expand or Next/Queue stay empty.
-            if (resolved.size == 1) {
+            // External browse clients use contextual queues. Native folder and playlist actions
+            // already send their chosen queue, including intentional single-track selections.
+            if (resolved.size == 1 && controller.packageName != packageName) {
                 val expanded = expandForPlayback(resolved[0], catalog)
                 Log.i(
                     TAG,

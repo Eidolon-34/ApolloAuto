@@ -168,6 +168,7 @@ private fun CarDeckScreen(onExit: () -> Unit) {
     val enabledVizModes by app.themeStore.enabledVisualizerModes.collectAsState()
     val driveMode by app.themeStore.driveMode.collectAsState()
     val companionLine by app.themeStore.companionLine.collectAsState()
+    ObserveVisualizerSurface(app.visualizerController)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val lifecycleState by lifecycle.currentStateFlow.collectAsState()
     val surfaceResumed = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)

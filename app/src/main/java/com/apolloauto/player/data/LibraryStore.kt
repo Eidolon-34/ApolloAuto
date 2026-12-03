@@ -27,10 +27,11 @@ class LibraryStore(context: Context) {
     private val _scanning = MutableStateFlow(false)
     val scanning: StateFlow<Boolean> = _scanning.asStateFlow()
 
-    private val _status = MutableStateFlow("Ready — scan phone music to start")
+    private val _status = MutableStateFlow("Ready to scan for music")
     val status: StateFlow<String> = _status.asStateFlow()
 
     fun setTreeUri(uri: Uri?) {
+        if (_treeUri.value == uri) return
         _treeUri.value = uri
         prefs.edit().apply {
             if (uri == null) remove(KEY_TREE) else putString(KEY_TREE, uri.toString())
@@ -38,6 +39,7 @@ class LibraryStore(context: Context) {
     }
 
     fun setSource(source: LibrarySource) {
+        if (_source.value == source) return
         _source.value = source
         prefs.edit().putString(KEY_SOURCE, source.name).apply()
     }

@@ -1,9 +1,13 @@
 package com.apolloauto.player.ui
 
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.util.Log
 import android.net.Uri
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -87,19 +91,28 @@ fun LibrarySettingsPanel() {
 
     fun launchPicker(launch: () -> Unit) {
         if (busy || pickerPending) return
-        notice = "Opening Android’s folder picker. Select the USB music folder, then Use this folder. If that screen is blank, press Back; Apollo has not started scanning yet."
+        notice = "Opening Android’s folder picker. Select a music folder and tap Use this folder."
         pickerPending = true
         launchLibraryFolderPicker(launch) { error ->
             pickerPending = false
             Log.e("ApolloLibraryUI", "Folder picker launch failed", error)
             notice = if (error is ActivityNotFoundException)
-                "This radio has no Android folder picker available. Enable or install the manufacturer’s Files/Documents app before adding a USB folder."
+                "Android’s folder picker is unavailable. Check indexed audio for music Android already sees."
             else "Android could not open its folder picker (${error.javaClass.simpleName}). No scan was started."
         }
     }
 
     val sources by app.musicSourceStore.sources.collectAsState()
     val errors by app.musicSourceStore.scanErrors.collectAsState()
+    val indexedVolumes by app.deviceScanner.volumes.collectAsState()
+    val audioPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+        Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
+    val requestAudioPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) scan("Checking Android indexed audio…") {
+            app.libraryScanCoordinator.scanOne(app.musicSourceStore.phoneMediastore())
+            notice = app.libraryStore.status.value
+        } else notice = "Android audio permission was denied."
+    }
     val interfaceStyle by app.themeStore.interfaceStyle.collectAsState()
     val Panel: @Composable (String, @Composable () -> Unit) -> Unit = { title, content ->
         ApolloStylePanel(title = title, interfaceStyle = interfaceStyle) { content() }
@@ -141,15 +154,15 @@ fun LibrarySettingsPanel() {
 
     Panel("APOLLO // STORAGE MATRIX") {
         Text(
-            "CHANGE PHONE FOLDER and ADD SOURCE open Android’s folder picker; RESCAN reads sources already linked. Removing a source never deletes music files.",
+            "Indexed audio can include USB when Android indexes the drive. A folder grant is optional.",
             color = p.dim,
             fontFamily = body,
             fontSize = 12.sp
         )
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SourceActionChip("CHANGE PHONE FOLDER", Modifier.weight(1f), enabled = !busy && !pickerPending) { launchPicker { openPhoneFolder.launch(null) } }
-            SourceActionChip("+ ADD SOURCE", Modifier.weight(1f), enabled = !busy && !pickerPending) { launchPicker { openAddSource.launch(null) } }
+            SourceActionChip("DEVICE FOLDER", Modifier.weight(1f), enabled = !busy && !pickerPending) { launchPicker { openPhoneFolder.launch(null) } }
+            SourceActionChip("+ USB / SD FOLDER", Modifier.weight(1f), enabled = !busy && !pickerPending) { launchPicker { openAddSource.launch(null) } }
         }
         Spacer(Modifier.height(8.dp))
         SourceActionChip("RESCAN ALL", Modifier.fillMaxWidth(), enabled = !busy && !pickerPending) {
@@ -172,6 +185,19 @@ fun LibrarySettingsPanel() {
 
     sources.forEach { source ->
         Panel(source.kindLabel) {
+            if (source.kind == MusicSourceKind.PHONE_MEDIASTORE) {
+                val labels = indexedVolumes.values.ifEmpty { listOf("Shared audio catalog") }
+                labels.forEach { label ->
+                    Text(label, color = p.soft, fontFamily = body, fontSize = 13.sp)
+                }
+                Text("Android may list device and USB music together.",
+                    color = p.dim, fontFamily = body, fontSize = 11.sp)
+                if (ContextCompat.checkSelfPermission(context, audioPermission) != PackageManager.PERMISSION_GRANTED) {
+                    SourceActionChip("ALLOW INDEXED AUDIO", enabled = !busy && !pickerPending) {
+                        requestAudioPermission.launch(audioPermission)
+                    }
+                }
+            }
             SourceCard(
                 source = source,
                 error = errors[source.id] ?: source.lastError,
@@ -267,8 +293,8 @@ private fun SourceCard(
                 SourceActionChip("REMOVE", enabled = enabled) { onRemove() }
             }
         }
-        Text(
-            "Remove drops Apollo’s index only — files stay on storage.",
+        if (source.kind != MusicSourceKind.PHONE_MEDIASTORE) Text(
+            "Removing this folder keeps its files.",
             color = p.dim,
             fontFamily = body,
             fontSize = 10.sp,

@@ -1,4 +1,11 @@
-# Public snapshot differences
+# Public source and APK
+
+The v110 release uses the qualified APK unchanged. Its app sources build on the
+reviewed v108 public source snapshot and retain both exclusions documented below.
+The release tag points to a reviewed copy of the v110 application source with
+public release documentation.
+
+## Historical v108 public export
 
 This source snapshot is based on the v108 radio candidate, with two public-export-only changes:
 
